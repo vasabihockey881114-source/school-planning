@@ -1,7 +1,9 @@
 """Составление расписания из данных: учителя, кабинеты, учебный план, лимиты. Без tkinter — можно тестировать отдельно."""
 import re, random, time
 
-DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]
+DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота"]
+ND = 5          # число учебных дней в неделю (5 или 6), задаётся в generate()
+WEEK6 = {5: 32, 6: 33, 7: 35, 8: 36, 9: 36, 10: 37, 11: 37}  # СанПиН 1.2.3685-21, табл. 6.6, шестидневка
 WEEK = {5: 29, 6: 30, 7: 32, 8: 33, 9: 33, 10: 34, 11: 34}   # макс. уроков в неделю (если нет в файле)
 DAILY = {5: 6, 6: 6, 7: 7, 8: 7, 9: 7, 10: 7, 11: 7}         # макс. уроков в день (проверьте по актуальному СанПиН)
 # Шкала трудности: СанПиН 1.2.3685-21, таблица 6.10 (5–9 классы). Порядок: 5, 6, 7, 8, 9 классы; None — предмета нет в таблице.
@@ -22,6 +24,10 @@ GROUP = {"математика": {"математика", "алгебра", "г�
 NOT_ROOM = re.compile(r"акт|библ|бибил|зал")
 
 S = lambda v: "" if v is None else str(v).strip()
+
+def split_names(v):
+    """«Иванова / Петрова» -> ['иванова', 'петрова'] (группы: на уроке сразу несколько учителей или кабинетов)."""
+    return [x.strip().lower() for x in re.split(r"\s*/\s*", S(v)) if x.strip() and x.strip() != "—"]
 
 def num(v):
     try: return int(float(S(v)))
@@ -76,21 +82,25 @@ def parse_excel(rows):
     return dict(teachers=teachers, rooms=rooms, plan=plan, limits=limits)
 
 # ---------- модель ----------
-def build_data(teachers, rooms, plan, limits):
+def build_data(teachers, rooms, plan, limits, days=5, pairs=()):
     T = [dict(name=S(n), subj=subjects(s), cls=set(class_list(c))) for n, s, c in teachers if S(n)]
     classes = sorted({c for t in T for c in t["cls"]}, key=lambda c: (grade(c) or 99, c))
     P = {}
     for row in plan:
         label = S(row[0]).strip(" ,")
         if label: P[canon(label)] = (label[:1].upper() + label[1:], {5 + i: (num(v) or 0) for i, v in enumerate(row[1:8])})
-    lim = dict(WEEK); lim.update({num(g): num(w) for g, w in limits if num(g) and num(w)})
+    lim = dict(WEEK6 if days == 6 else WEEK); lim.update({num(g): num(w) for g, w in limits if num(g) and num(w)})
     spec, gen, cap = {}, [], {}
     for n, s in rooms:
         if not S(n): continue
         cap[S(n)] = SPORT_CAP if "спорт" in S(n).lower() else 1
         if S(s): spec.setdefault(canon(s), []).append(S(n))
         elif not NOT_ROOM.search(S(n).lower()): gen.append(S(n))
-    return dict(teachers=T, classes=classes, plan=P, limits=lim, spec=spec, gen=gen, cap=cap)
+    prs = {}   # класс -> [(предмет1, предмет2)]: класс делится на две группы, предметы идут одновременно
+    for cl, sub in pairs:
+        parts = [x.strip() for x in re.split(r"\s*[/;]\s*", S(sub)) if x.strip()]
+        if S(cl) and len(parts) == 2: prs.setdefault(S(cl).lower(), []).append((canon(parts[0]), canon(parts[1])))
+    return dict(pairs=prs, teachers=T, classes=classes, plan=P, limits=lim, spec=spec, gen=gen, cap=cap)
 
 def make_lessons(M, P, warn):
     L, load, noteacher = [], {}, {}
@@ -99,25 +109,39 @@ def make_lessons(M, P, warn):
     for cls in M["classes"]:
         g = grade(cls)
         if g not in grades: warn(f"Для класса {cls.upper()} нет учебного плана (параллель {g}), класс пропущен"); continue
-        total = 0
+        total, skip = 0, set()
+        cands = lambda key: [t["name"] for t in M["teachers"] if cls in t["cls"] and key in t["subj"]] or pool(key)
+        for k1, k2 in M.get("pairs", {}).get(cls, []):
+            if k1 not in M["plan"] or k2 not in M["plan"]: warn(f"{cls.upper()}: предмета из пары групп нет в учебном плане, пара пропущена"); continue
+            (l1, h1), (l2, h2) = M["plan"][k1], M["plan"][k2]; n1, n2 = h1.get(g, 0), h2.get(g, 0); n = max(n1, n2)
+            if n <= 0: continue
+            if n1 != n2: warn(f"{cls.upper()}: у пары «{l1} / {l2}» разные часы ({n1} и {n2}), взято {n}")
+            parts = []
+            for k, l in ((k1, l1), (k2, l2)):
+                c = cands(k)
+                if not c: noteacher.setdefault(l, []).append(cls.upper())
+                if len(c) == 1: load[c[0]] = load.get(c[0], 0) + n
+                parts.append(dict(key=k, cands=c))
+            skip |= {k1, k2}; total += n
+            L += [dict(cls=cls, g=g, key=k1 + "/" + k2, label=f"{l1} / {l2}", cands=[], n=n, pair=parts) for _ in range(n)]
         for key, (label, hrs) in M["plan"].items():
             n = hrs.get(g, 0)
-            if n <= 0: continue
+            if n <= 0 or key in skip: continue
             total += n
-            c = [t["name"] for t in M["teachers"] if cls in t["cls"] and key in t["subj"]] or pool(key)
+            c = cands(key)
             if not c: noteacher.setdefault(label, []).append(cls.upper())
             if len(c) == 1: load[c[0]] = load.get(c[0], 0) + n
             L += [dict(cls=cls, g=g, key=key, label=label, cands=c, n=n) for _ in range(n)]
         if total > M["limits"].get(g, 99): warn(f"{cls.upper()}: по плану {total} ч в неделю, а максимум {M['limits'][g]}")
-        if total > DAILY.get(g, 7) * 5: warn(f"{cls.upper()}: {total} ч не помещается в 5 дней")
+        if total > DAILY.get(g, 7) * ND: warn(f"{cls.upper()}: {total} ч не помещается в {ND} дней")
     for label, cl in noteacher.items():
         warn(f"Нет учителя по предмету «{label}» у классов: {', '.join(cl)} (уроки поставлены без учителя)")
-    slots = 5 * P
+    slots = ND * P
     for t, v in sorted(load.items(), key=lambda x: -x[1]):
         if v > slots: warn(f"Перегруз: {t} — {v} уроков по плану, а в неделе только {slots} окон")
     for x in L: x["prio"] = (load.get(x["cands"][0], 0) / slots * 10 if len(x["cands"]) == 1 else 0) \
                            + (4 if x["key"] in M["spec"] else 0) + x["n"] / 2
-    for x in L: x["sc"] = difficulty(x["key"], x["g"])
+    for x in L: x["sc"] = max(difficulty(p["key"], x["g"]) for p in x["pair"]) if x.get("pair") else difficulty(x["key"], x["g"])
     return L
 
 # ---------- размещение ----------
@@ -125,11 +149,28 @@ class State:
     def __init__(s, M, P): s.M, s.P, s.cb, s.tb, s.rb, s.nd, s.ns, s.tl, s.home = M, P, {}, set(), {}, {}, {}, {}, {}
 
     def teacher(s, L, d, p):
+        if L.get("pair"):   # две группы: у каждой свой предмет и свой учитель, одновременно
+            used = []
+            for part in L["pair"]:
+                c = [t for t in part["cands"] if (t, d, p) not in s.tb and t not in used]
+                if part["cands"] and not c: return None
+                used.append(min(c, key=lambda t: s.tl.get(t, 0)) if c else "—")
+            return " / ".join(used)
         c = [t for t in L["cands"] if (t, d, p) not in s.tb]
         if L["cands"] and not c: return None
         return min(c, key=lambda t: s.tl.get(t, 0)) if c else ""
 
     def room(s, L, d, p):
+        if L.get("pair"):   # у каждой группы свой кабинет: специальный по предмету или любой свободный
+            used, h = [], s.home.get(L["cls"])
+            for part in L["pair"]:
+                sp = s.M["spec"].get(part["key"]); pool = sp or ([h] if h else []) + list(s.M["gen"])
+                r = next((r for r in pool if r not in used and s.rb.get((d, p, r), 0) < s.M["cap"].get(r, 1)), None)
+                if r is None:
+                    if sp: return None
+                    r = "—"
+                used.append(r)
+            return " / ".join(used)
         sp = s.M["spec"].get(L["key"])
         if sp: return next((r for r in sp if s.rb.get((d, p, r), 0) < s.M["cap"][r]), None)
         h = s.home.get(L["cls"])
@@ -145,16 +186,16 @@ class State:
 
     def put(s, L, d, p, t, r):
         L.update(d=d, p=p, t=t, r=r); s.cb[(L["cls"], d, p)] = L
-        if t: s.tb.add((t, d, p)); s.tl[t] = s.tl.get(t, 0) + 1
-        if r: s.rb[(d, p, r)] = s.rb.get((d, p, r), 0) + 1
-        if r and L["key"] not in s.M["spec"]: s.home.setdefault(L["cls"], r)
+        for x in [x for x in (t or "").split(" / ") if x and x != "—"]: s.tb.add((x, d, p)); s.tl[x] = s.tl.get(x, 0) + 1
+        for x in [x for x in (r or "").split(" / ") if x and x != "—"]: s.rb[(d, p, x)] = s.rb.get((d, p, x), 0) + 1
+        if r and not L.get("pair") and L["key"] not in s.M["spec"]: s.home.setdefault(L["cls"], r)
         k = (L["cls"], d); s.nd[k] = s.nd.get(k, 0) + 1
         k = (L["cls"], d, L["key"]); s.ns[k] = s.ns.get(k, 0) + 1
 
     def drop(s, L):
         d, p, t, r = L["d"], L["p"], L["t"], L["r"]; del s.cb[(L["cls"], d, p)]
-        if t: s.tb.discard((t, d, p)); s.tl[t] -= 1
-        if r: s.rb[(d, p, r)] -= 1
+        for x in [x for x in (t or "").split(" / ") if x and x != "—"]: s.tb.discard((x, d, p)); s.tl[x] -= 1
+        for x in [x for x in (r or "").split(" / ") if x and x != "—"]: s.rb[(d, p, x)] -= 1
         s.nd[(L["cls"], d)] -= 1; s.ns[(L["cls"], d, L["key"])] -= 1
 
     def compact(s):
@@ -179,7 +220,7 @@ def attempt(M, lessons, P, rng):
     for L in sorted(lessons, key=lambda x: -(x["prio"] + rng.random() * 3)):
         best, why = None, {"в расписании класса нет свободных мест": 0, "учитель занят": 0, "нет свободного специального кабинета": 0}
         ks = list(why)
-        for d in range(5):
+        for d in range(ND):
             if s.nd.get((L["cls"], d), 0) >= DAILY.get(L["g"], 7) or s.ns.get((L["cls"], d, L["key"]), 0) >= 2:
                 why[ks[0]] += P; continue
             for p in range(1, P + 1):
@@ -196,8 +237,8 @@ def attempt(M, lessons, P, rng):
 
 def ccost(s, c, g):
     """Штраф за нарушения СанПиН у одного класса (зависит только от его уроков)."""
-    n, sc, pen = [0] * 5, [0] * 5, 0.0
-    for d in range(5):
+    n, sc, pen = [0] * ND, [0] * ND, 0.0
+    for d in range(ND):
         ps, seen = [], {}
         for p in range(1, s.P + 1):
             L = s.cb.get((c, d, p))
@@ -206,8 +247,8 @@ def ccost(s, c, g):
             if L["sc"] > 6: pen += W_POS * (L["sc"] - 6) * (1 if p == 1 else max(0, p - 4))
         if ps: pen += W_GAP * (max(ps) - len(ps))
         pen += W_SAME * sum(k - 1 for k in seen.values() if k > 1) + W_NORM * max(0, n[d] - DAILY.get(g, 7))
-    peak = max(sc[1], sc[2])
-    return pen + W_WEEK * (max(0, sc[0] - peak) + max(0, sc[4] - peak)) + W_EVEN * max(0, max(n) - min(n) - 1)
+    peak = max(sc[1], sc[2]); light = (0, 4, 5) if ND == 6 else (0, ND - 1); wk = n[:5] if ND == 6 else n
+    return pen + W_WEEK * sum(max(0, sc[i] - peak) for i in light) + W_EVEN * max(0, max(wk) - min(wk) - 1) + (W_EVEN * max(0, n[5] - max(wk)) if ND == 6 else 0)
 
 def try_put(s, L, d, p):
     t = s.teacher(L, d, p)
@@ -221,7 +262,7 @@ def force_place(s, un):
     left = []
     for L, why in un:
         best = None
-        for d in range(5):
+        for d in range(ND):
             for p in range(1, s.P + 1):
                 if (L["cls"], d, p) in s.cb: continue
                 if try_put(s, L, d, p):
@@ -243,7 +284,7 @@ def anneal(s, rounds, seconds, rng, progress, unplaced):
         if i % 200 == 0 and el > seconds: break
         if i and i % 3000 == 0 and progress: progress(i // 3000, rounds, (unplaced, int(sum(cur.values()))))
         T = 6.0 * (0.05 ** max(i / steps, el / seconds))
-        c = rng.choice(cls); L = rng.choice(by[c]); d2, p2 = rng.randrange(5), rng.randrange(1, s.P + 1)
+        c = rng.choice(cls); L = rng.choice(by[c]); d2, p2 = rng.randrange(ND), rng.randrange(1, s.P + 1)
         o1 = (L["d"], L["p"], L["t"], L["r"])
         if (d2, p2) == o1[:2]: continue
         L2 = s.cb.get((c, d2, p2)); s.drop(L)
@@ -265,8 +306,8 @@ def analyse(s, P):
         out[k][0] += 1
         if len(out[k][1]) < 8: out[k][1].append(text)
     for c in sorted({k[0] for k in s.cb}):
-        g = next(L["g"] for L in s.cb.values() if L["cls"] == c); n, sc = [0] * 5, [0] * 5
-        for d in range(5):
+        g = next(L["g"] for L in s.cb.values() if L["cls"] == c); n, sc = [0] * ND, [0] * ND
+        for d in range(ND):
             ls = [(p, s.cb[(c, d, p)]) for p in range(1, P + 1) if (c, d, p) in s.cb]
             n[d] = len(ls); sc[d] = sum(L["sc"] for _, L in ls)
             if n[d] > DAILY.get(g, 7): add("norm", f"{c.upper()}, {DAYS[d]}: {n[d]} уроков при максимуме {DAILY.get(g, 7)}")
@@ -275,12 +316,14 @@ def analyse(s, P):
             for k in sorted({k for k in keys if keys.count(k) > 1}): add("same", f"{c.upper()}, {DAYS[d]}: {k} два раза")
             for p, L in ls:
                 if L["sc"] >= HARD_FROM and not 2 <= p <= 4: add("hard", f"{c.upper()}, {DAYS[d]}, {p} урок: {L['label']} ({L['sc']} б.)")
-        if max(sc[0], sc[4]) > max(sc[1], sc[2]): add("peak", f"{c.upper()}: баллы трудности Пн {sc[0]}, Вт {sc[1]}, Ср {sc[2]}, Чт {sc[3]}, Пт {sc[4]}")
-        if max(n) - min(n) > 1: add("even", f"{c.upper()}: уроков по дням {n}")
+        light = (0, 4, 5) if ND == 6 else (0, ND - 1)
+        if max(sc[i] for i in light) > max(sc[1], sc[2]): add("peak", f"{c.upper()}: баллы трудности " + ", ".join(f"{DAYS[i][:2]} {sc[i]}" for i in range(ND)))
+        wk = n[:5] if ND == 6 else n
+        if max(wk) - min(wk) > 1 or (ND == 6 and n[5] > max(wk)): add("even", f"{c.upper()}: уроков по дням {n}")
     return out
 
 NAMES = {"norm": "[НОРМА, табл. 6.6] Уроков в день больше допустимого", "hard": f"[Рекомендация] Сложный предмет (от {HARD_FROM} баллов) не на 2–4 уроке",
-         "peak": "[Рекомендация] Понедельник или пятница тяжелее вторника и среды", "gap": "[Практика] Окна между уроками",
+         "peak": "[Рекомендация] Понедельник, пятница или суббота тяжелее вторника и среды", "gap": "[Практика] Окна между уроками",
          "same": "[Практика] Один предмет дважды в день", "even": "[Рекомендация] Неравномерно по дням (разница больше 1 урока)"}
 
 def violation_lines(A):
@@ -300,6 +343,8 @@ def check_rows(rows, P=7):
         if day is None or not S(cls): continue
         g, key = grade(S(cls).lower()) or 0, canon(subj)
         cb[(S(cls).lower(), DAYS.index(day), int(les))] = dict(cls=S(cls).lower(), g=g, key=key, label=S(subj), sc=difficulty(key, g))
+    global ND
+    ND = 6 if any(k[1] == 5 for k in cb) else 5
     return analyse(SimpleNamespace(cb=cb), max([P] + [k[2] for k in cb]))
 
 def cell_conflicts(cells):
@@ -307,11 +352,19 @@ def cell_conflicts(cells):
     occ, bad = {}, set()
     for k, r in cells.items():
         for kind in ("teacher", "cabinet"):
-            v = S(r.get(kind)).lower()
-            if v: occ.setdefault((kind, v, k[1], k[2]), []).append(k)
+            for v in split_names(r.get(kind)): occ.setdefault((kind, v, k[1], k[2]), []).append(k)
     for (kind, v, d, p), ks in occ.items():
         if len(ks) > (SPORT_CAP if kind == "cabinet" and "спорт" in v else 1): bad.update(ks)
     return bad
+
+def slot_messages(cells, cls, d, p, teacher, cabinet):
+    """Конфликты, если в клетку (класс, день, урок) поставить этого учителя и этот кабинет."""
+    msgs, t, k = [], S(teacher).lower(), S(cabinet).lower()
+    for (c2, d2, p2), o in cells.items():
+        if c2 == cls or (d2, p2) != (d, p): continue
+        if set(split_names(t)) & set(split_names(o.get("teacher"))): msgs.append(f"Учитель {S(teacher)} в это время ведёт урок у {c2.upper()}")
+        if set(split_names(k)) & set(split_names(o.get("cabinet"))) and not (SPORT_CAP > 1 and "спорт" in k): msgs.append(f"Кабинет {S(cabinet)} в это время занят классом {c2.upper()}")
+    return msgs
 
 def move_messages(cells, src, dst):
     """Что будет нарушено, если урок из src поставить в dst (а урок из dst, если он есть, в src)."""
@@ -321,12 +374,14 @@ def move_messages(cells, src, dst):
         t, k = S(r.get("teacher")).lower(), S(r.get("cabinet")).lower()
         for (c2, d2, p2), o in cells.items():
             if c2 == c or (d2, p2) != (d, p): continue
-            if t and S(o.get("teacher")).lower() == t: msgs.append(f"Учитель {r['teacher']} в это время ведёт урок у {c2.upper()} ({DAYS[d]}, {p} урок)")
-            if k and S(o.get("cabinet")).lower() == k and not (SPORT_CAP > 1 and "спорт" in k):
+            if set(split_names(t)) & set(split_names(o.get("teacher"))): msgs.append(f"Учитель {r['teacher']} в это время ведёт урок у {c2.upper()} ({DAYS[d]}, {p} урок)")
+            if set(split_names(k)) & set(split_names(o.get("cabinet"))) and not (SPORT_CAP > 1 and "спорт" in k):
                 msgs.append(f"Кабинет {r['cabinet']} в это время занят классом {c2.upper()} ({DAYS[d]}, {p} урок)")
     return msgs
 
-def generate(M, P, attempts=30, progress=None, limit=25):
+def generate(M, P, attempts=30, progress=None, limit=25, days=5):
+    global ND
+    ND = 6 if days == 6 else 5
     warns = []; lessons = make_lessons(M, P, warns.append)
     if not lessons: raise ValueError("Нет данных для составления: проверьте учителей (с классами) и учебный план")
     best = None
